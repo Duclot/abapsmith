@@ -689,7 +689,7 @@ export class SessionTransport implements SessionTrOwner {
     // Step 4: server-imposed pin — not an adoption. SAP is reporting the
     // object is already recorded in that request, so it's the only answer.
     if (pinnedTo !== undefined && pinnedTo !== "") {
-      return this.#resolvePin(pinnedTo, pinnedOwner, pinnedObject, obj, wanted);
+      return this.#resolvePin(conn, pinnedTo, pinnedOwner, pinnedObject, obj, wanted);
     }
 
     // Step 5: a TRKORR the caller named.
@@ -877,13 +877,14 @@ export class SessionTransport implements SessionTrOwner {
     return this.#policy.pins.includes(trkorr);
   }
 
-  #resolvePin(
+  async #resolvePin(
+    conn: AbapConnection,
     pinnedTo: string,
     pinnedOwner: string | undefined,
     pinnedObject: { pgmid: string; type: string; name: string } | undefined,
     obj: SessionTrTarget,
     wanted: string | undefined,
-  ): SessionTrResolution {
+  ): Promise<SessionTrResolution> {
     const me = this.#whoami();
     if (
       pinnedOwner !== undefined &&
@@ -892,16 +893,23 @@ export class SessionTransport implements SessionTrOwner {
       me !== "" &&
       pinnedOwner.toUpperCase() !== me.toUpperCase()
     ) {
-      return denied(
-        "pinned-elsewhere",
-        "TRANSPORT_LOCKED",
-        `${obj.name ?? obj.uri} is already recorded in request ${pinnedTo}, which belongs to ${pinnedOwner}, not ${me}.`,
-        `Ask ${pinnedOwner} to release ${pinnedTo}, or add yourself to it.`,
+      // Someone else's request, but SAP lets every user with an open task in it
+      // record there. The check response is not enough to tell, so read the
+      // request; a failed read throws and nothing is written.
+      const problem = await this.#checkUsable(conn, pinnedTo, () =>
+        denied(
+          "pinned-elsewhere",
+          "TRANSPORT_LOCKED",
+          `${obj.name ?? obj.uri} is already recorded in request ${pinnedTo}, which belongs to ${pinnedOwner}, and ${me} has no open task in it.`,
+          `Ask ${pinnedOwner} to release ${pinnedTo}, or add yourself to it.`,
+        ),
       );
+      if (problem !== undefined) return problem;
     }
-    // Owner matches, or we cannot establish the connected user. Either way the
-    // object is already in that request, so it is the only possible answer —
-    // this is SAP imposing a request on us, not us adopting one.
+    // Owner matches, we hold an open task in it, or we cannot establish the
+    // connected user. Either way the object is already in that request, so it
+    // is the only possible answer — this is SAP imposing a request on us, not
+    // us adopting one.
     //
     // The caller asked for a different request than the one CTS already has
     // the object in. The pin still wins — that is CTS's call, not ours — but
@@ -1321,11 +1329,13 @@ export class SessionTransport implements SessionTrOwner {
 
   /**
    * Is `trkorr` a request we can write into right now? Returns `undefined` when
-   * it is, or the `denied` resolution explaining why not.
+   * it is, or the `denied` resolution explaining why not. `notOurs` replaces
+   * the default refusal for another user's request we hold no open task in.
    */
   async #checkUsable(
     conn: AbapConnection,
     trkorr: string,
+    notOurs?: () => SessionTrResolution,
   ): Promise<SessionTrResolution | undefined> {
     let request;
     try {
@@ -1360,12 +1370,15 @@ export class SessionTransport implements SessionTrOwner {
       me !== "" &&
       request.owner !== "" &&
       request.owner.toUpperCase() !== me.toUpperCase() &&
-      !request.tasks.some((t) => t.owner.toUpperCase() === me.toUpperCase())
+      !request.tasks.some(
+        (t) => t.status === "modifiable" && t.owner.toUpperCase() === me.toUpperCase(),
+      )
     ) {
+      if (notOurs !== undefined) return notOurs();
       return denied(
         "corrnr-unusable",
         "TRANSPORT_LOCKED",
-        `Transport request ${trkorr} belongs to ${request.owner}, and ${me} has no task in it.`,
+        `Transport request ${trkorr} belongs to ${request.owner}, and ${me} has no open task in it.`,
       );
     }
     return undefined;

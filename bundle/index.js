@@ -107294,7 +107294,7 @@ var SessionTransport = class _SessionTransport {
       );
     }
     if (pinnedTo !== void 0 && pinnedTo !== "") {
-      return this.#resolvePin(pinnedTo, pinnedOwner, pinnedObject, obj, wanted);
+      return this.#resolvePin(conn, pinnedTo, pinnedOwner, pinnedObject, obj, wanted);
     }
     if (wanted !== void 0) {
       if (!this.#callerMayName(wanted)) {
@@ -107447,15 +107447,20 @@ var SessionTransport = class _SessionTransport {
     if (this.#policy.wildcard) return true;
     return this.#policy.pins.includes(trkorr);
   }
-  #resolvePin(pinnedTo, pinnedOwner, pinnedObject, obj, wanted) {
+  async #resolvePin(conn, pinnedTo, pinnedOwner, pinnedObject, obj, wanted) {
     const me = this.#whoami();
     if (pinnedOwner !== void 0 && pinnedOwner !== "" && me !== void 0 && me !== "" && pinnedOwner.toUpperCase() !== me.toUpperCase()) {
-      return denied(
-        "pinned-elsewhere",
-        "TRANSPORT_LOCKED",
-        `${obj.name ?? obj.uri} is already recorded in request ${pinnedTo}, which belongs to ${pinnedOwner}, not ${me}.`,
-        `Ask ${pinnedOwner} to release ${pinnedTo}, or add yourself to it.`
+      const problem = await this.#checkUsable(
+        conn,
+        pinnedTo,
+        () => denied(
+          "pinned-elsewhere",
+          "TRANSPORT_LOCKED",
+          `${obj.name ?? obj.uri} is already recorded in request ${pinnedTo}, which belongs to ${pinnedOwner}, and ${me} has no open task in it.`,
+          `Ask ${pinnedOwner} to release ${pinnedTo}, or add yourself to it.`
+        )
       );
+      if (problem !== void 0) return problem;
     }
     const overrode = wanted !== void 0 && wanted !== pinnedTo.toUpperCase() ? wanted : void 0;
     const note = overrode !== void 0 ? ` (overriding the requested ${overrode})` : "";
@@ -107720,9 +107725,10 @@ var SessionTransport = class _SessionTransport {
   }
   /**
    * Is `trkorr` a request we can write into right now? Returns `undefined` when
-   * it is, or the `denied` resolution explaining why not.
+   * it is, or the `denied` resolution explaining why not. `notOurs` replaces
+   * the default refusal for another user's request we hold no open task in.
    */
-  async #checkUsable(conn, trkorr) {
+  async #checkUsable(conn, trkorr, notOurs) {
     let request;
     try {
       request = await this.#cts.trShow(conn, trkorr);
@@ -107751,11 +107757,14 @@ var SessionTransport = class _SessionTransport {
       );
     }
     const me = this.#whoami();
-    if (me !== void 0 && me !== "" && request.owner !== "" && request.owner.toUpperCase() !== me.toUpperCase() && !request.tasks.some((t) => t.owner.toUpperCase() === me.toUpperCase())) {
+    if (me !== void 0 && me !== "" && request.owner !== "" && request.owner.toUpperCase() !== me.toUpperCase() && !request.tasks.some(
+      (t) => t.status === "modifiable" && t.owner.toUpperCase() === me.toUpperCase()
+    )) {
+      if (notOurs !== void 0) return notOurs();
       return denied(
         "corrnr-unusable",
         "TRANSPORT_LOCKED",
-        `Transport request ${trkorr} belongs to ${request.owner}, and ${me} has no task in it.`
+        `Transport request ${trkorr} belongs to ${request.owner}, and ${me} has no open task in it.`
       );
     }
     return void 0;
