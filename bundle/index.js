@@ -107294,7 +107294,7 @@ var SessionTransport = class _SessionTransport {
       );
     }
     if (pinnedTo !== void 0 && pinnedTo !== "") {
-      return this.#resolvePin(pinnedTo, pinnedOwner, pinnedObject, obj, wanted);
+      return this.#resolvePin(conn, pinnedTo, pinnedOwner, pinnedObject, obj, wanted);
     }
     if (wanted !== void 0) {
       if (!this.#callerMayName(wanted)) {
@@ -107447,15 +107447,20 @@ var SessionTransport = class _SessionTransport {
     if (this.#policy.wildcard) return true;
     return this.#policy.pins.includes(trkorr);
   }
-  #resolvePin(pinnedTo, pinnedOwner, pinnedObject, obj, wanted) {
+  async #resolvePin(conn, pinnedTo, pinnedOwner, pinnedObject, obj, wanted) {
     const me = this.#whoami();
     if (pinnedOwner !== void 0 && pinnedOwner !== "" && me !== void 0 && me !== "" && pinnedOwner.toUpperCase() !== me.toUpperCase()) {
-      return denied(
-        "pinned-elsewhere",
-        "TRANSPORT_LOCKED",
-        `${obj.name ?? obj.uri} is already recorded in request ${pinnedTo}, which belongs to ${pinnedOwner}, not ${me}.`,
-        `Ask ${pinnedOwner} to release ${pinnedTo}, or add yourself to it.`
+      const problem = await this.#checkUsable(
+        conn,
+        pinnedTo,
+        () => denied(
+          "pinned-elsewhere",
+          "TRANSPORT_LOCKED",
+          `${obj.name ?? obj.uri} is already recorded in request ${pinnedTo}, which belongs to ${pinnedOwner}, and ${me} has no open task in it.`,
+          `Ask ${pinnedOwner} to release ${pinnedTo}, or add yourself to it.`
+        )
       );
+      if (problem !== void 0) return problem;
     }
     const overrode = wanted !== void 0 && wanted !== pinnedTo.toUpperCase() ? wanted : void 0;
     const note = overrode !== void 0 ? ` (overriding the requested ${overrode})` : "";
@@ -107720,9 +107725,10 @@ var SessionTransport = class _SessionTransport {
   }
   /**
    * Is `trkorr` a request we can write into right now? Returns `undefined` when
-   * it is, or the `denied` resolution explaining why not.
+   * it is, or the `denied` resolution explaining why not. `notOurs` replaces
+   * the default refusal for another user's request we hold no open task in.
    */
-  async #checkUsable(conn, trkorr) {
+  async #checkUsable(conn, trkorr, notOurs) {
     let request;
     try {
       request = await this.#cts.trShow(conn, trkorr);
@@ -107751,11 +107757,14 @@ var SessionTransport = class _SessionTransport {
       );
     }
     const me = this.#whoami();
-    if (me !== void 0 && me !== "" && request.owner !== "" && request.owner.toUpperCase() !== me.toUpperCase() && !request.tasks.some((t) => t.owner.toUpperCase() === me.toUpperCase())) {
+    if (me !== void 0 && me !== "" && request.owner !== "" && request.owner.toUpperCase() !== me.toUpperCase() && !request.tasks.some(
+      (t) => t.status === "modifiable" && t.owner.toUpperCase() === me.toUpperCase()
+    )) {
+      if (notOurs !== void 0) return notOurs();
       return denied(
         "corrnr-unusable",
         "TRANSPORT_LOCKED",
-        `Transport request ${trkorr} belongs to ${request.owner}, and ${me} has no task in it.`
+        `Transport request ${trkorr} belongs to ${request.owner}, and ${me} has no open task in it.`
       );
     }
     return void 0;
@@ -112902,7 +112911,7 @@ function escapeXmlAttr3(value) {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 function buildProgramCreateBody(input) {
-  return `<?xml version="1.0" encoding="UTF-8"?><program:abapProgram xmlns:program="http://www.sap.com/adt/programs/programs" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:abapsource="http://www.sap.com/adt/abapsource" adtcore:description="${escapeXmlAttr3(input.description)}" adtcore:name="${escapeXmlAttr3(input.name.toUpperCase())}" adtcore:type="PROG/P" adtcore:language="EN" adtcore:masterLanguage="EN" adtcore:responsible="${escapeXmlAttr3(input.responsible)}"` + (input.fixPointArithmetic ? ` abapsource:fixPointArithmetic="true"` : ``) + `><adtcore:packageRef adtcore:name="${escapeXmlAttr3(input.packageName)}"/></program:abapProgram>`;
+  return `<?xml version="1.0" encoding="UTF-8"?><program:abapProgram xmlns:program="http://www.sap.com/adt/programs/programs" xmlns:adtcore="http://www.sap.com/adt/core" xmlns:abapsource="http://www.sap.com/adt/abapsource" adtcore:description="${escapeXmlAttr3(input.description)}" adtcore:name="${escapeXmlAttr3(input.name.toUpperCase())}" adtcore:type="PROG/P" adtcore:language="${escapeXmlAttr3(input.language || "EN")}" adtcore:masterLanguage="${escapeXmlAttr3(input.language || "EN")}" adtcore:responsible="${escapeXmlAttr3(input.responsible)}"` + (input.fixPointArithmetic ? ` abapsource:fixPointArithmetic="true"` : ``) + `><adtcore:packageRef adtcore:name="${escapeXmlAttr3(input.packageName)}"/></program:abapProgram>`;
 }
 function parseFixPointArithmetic(descriptorXml) {
   const m = descriptorXml.match(/abapsource:fixPointArithmetic="(true|false)"/);
@@ -112914,7 +112923,9 @@ async function createProgram(conn, target, corr, fixPointArithmetic) {
     description: target.description,
     packageName: target.packageName,
     responsible: conn.cfg.user,
-    fixPointArithmetic
+    fixPointArithmetic,
+    // Same rule as write.ts's creationLanguage(); inlined to avoid a circular import.
+    language: conn.cfg.language?.trim().toUpperCase() || void 0
   });
   try {
     await conn.post(PROGRAM_CREATE_COLLECTION, {
@@ -114327,6 +114338,10 @@ async function createNewObject(conn, t, corr, payload, fixedPointArithmetic = tr
       name: t.name,
       ...parent,
       description: t.description,
+      // The vendor library defaults both to "EN"; a system whose original
+      // language differs refuses the create (DDIC_ADT_DDLS 016). Sent only when
+      // configured, so an unset ABAP_LANGUAGE keeps the old body byte for byte.
+      ...creationLanguageOverride(conn),
       // `responsible` defaults to the logged-on user inside the library.
       // Two literal shapes, never a `corrNr: undefined` — see above.
       ...corr?.kind === "transport" ? { transport: corr.corrNr } : {}
@@ -114359,10 +114374,18 @@ function containerParent(t) {
 function escapeXmlAttr4(value) {
   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
+function creationLanguage(conn) {
+  const configured = conn.cfg.language?.trim().toUpperCase();
+  return configured ? configured : "EN";
+}
+function creationLanguageOverride(conn) {
+  const configured = conn.cfg.language?.trim().toUpperCase();
+  return configured ? { language: configured, masterLanguage: configured } : {};
+}
 function buildSkeletonXml(conn, t, skeleton) {
   const root = skeleton.rootName;
   const rootAttrs = skeleton.rootAttributes ? `${skeleton.rootAttributes} ` : "";
-  return `<${root} ${skeleton.namespace} xmlns:adtcore="http://www.sap.com/adt/core" ` + rootAttrs + `adtcore:description="${escapeXmlAttr4(t.description)}" adtcore:name="${escapeXmlAttr4(t.name)}" adtcore:type="${escapeXmlAttr4(t.type)}" adtcore:language="EN" adtcore:masterLanguage="EN" adtcore:responsible="${escapeXmlAttr4(conn.cfg.user)}"><adtcore:packageRef adtcore:name="${escapeXmlAttr4(t.packageName)}"/></${root}>`;
+  return `<${root} ${skeleton.namespace} xmlns:adtcore="http://www.sap.com/adt/core" ` + rootAttrs + `adtcore:description="${escapeXmlAttr4(t.description)}" adtcore:name="${escapeXmlAttr4(t.name)}" adtcore:type="${escapeXmlAttr4(t.type)}" adtcore:language="${escapeXmlAttr4(creationLanguage(conn))}" adtcore:masterLanguage="${escapeXmlAttr4(creationLanguage(conn))}" adtcore:responsible="${escapeXmlAttr4(conn.cfg.user)}"><adtcore:packageRef adtcore:name="${escapeXmlAttr4(t.packageName)}"/></${root}>`;
 }
 function firstHeader2(headers, name) {
   const lower = name.toLowerCase();

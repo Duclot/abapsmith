@@ -12,6 +12,11 @@ version was set to `0.3.0`, which is intended.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An object already recorded in another user's request can be changed when the connected user has an open task in that request.** The server-pin check compared the request owner only and refused with `TRANSPORT_LOCKED` (`pinned-elsewhere`), although SAP allows the write and a caller-named request was already accepted on the same condition. The request is now read before deciding: it must be modifiable and hold a modifiable task of the connected user. A failed read refuses the write. No extra read when the user owns the request. This also applies under `ABAP_ALLOW_TRANSPORTS=auto`; a pinned list still refuses a server-imposed request it does not contain.
+- **A released task no longer counts as a task of the connected user** when a caller-named or configured request belongs to someone else.
+
 ## [0.6.42] - 2026-10-16
 
 ### Fixed
